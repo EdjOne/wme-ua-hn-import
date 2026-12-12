@@ -1,11 +1,11 @@
 // ==UserScript==
 // @name         WME UA-RPP
 // @namespace    https://github.com/EdjOne/house-number
-// @version     1.13.0
+// @version     1.13.1
 // @description  Швидкий імпорт RPP UA 🇺🇦
 // @author       EdjOne, Sapozhnik, Hermes Agent AI
-// @downloadURL  https://github.com/EdjOne/wme-ua-hn-import/raw/refs/heads/main/src/ua-hn-import.user.js
-// @updateURL    https://github.com/EdjOne/wme-ua-hn-import/raw/refs/heads/main/src/ua-hn-import.user.js
+// @downloadURL  https://raw.githubusercontent.com/EdjOne/wme-ua-hn-import/main/src/ua-hn-import.user.js
+// @updateURL    https://raw.githubusercontent.com/EdjOne/wme-ua-hn-import/main/src/ua-hn-import.user.js
 // @icon         data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiI+PHBvbHlnb24gZmlsbD0iI2ViOTMzYiIgcG9pbnRzPSI0OCwwIDAsOTYgOTYsOTYiLz48L3N2Zz4=
 // @icon64       data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiI+PHBvbHlnb24gZmlsbD0iI2ViOTMzYiIgcG9pbnRzPSI0OCwwIDAsOTYgOTYsOTYiLz48L3N2Zz4=
 // @match        https://www.waze.com/editor*
@@ -304,32 +304,61 @@
   function snapToNearestRoad(lon, lat, preferredStreetId) {
     try {
       const allSegments = wmeSDK.DataModel.Segments.getAll();
+      let preferredNorm = '';
+      if (preferredStreetId) {
+        const prefStreet = wmeSDK.DataModel.Streets.getById({ streetId: preferredStreetId });
+        if (prefStreet?.name) {
+          preferredNorm = normalizeForComparison(cleanStreetName(prefStreet.name));
+        }
+      }
+
+      const matchesPreferredStreet = (seg) => {
+        if (!preferredStreetId) return true;
+        if (seg.primaryStreetId === preferredStreetId) return true;
+        if (seg.alternateStreetIds?.includes(preferredStreetId)) return true;
+        if (preferredNorm) {
+          if (seg.primaryStreetId) {
+            const ps = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
+            if (ps?.name && normalizeForComparison(cleanStreetName(ps.name)) === preferredNorm) return true;
+          }
+          if (seg.alternateStreetIds?.length) {
+            for (const aid of seg.alternateStreetIds) {
+              const as = wmeSDK.DataModel.Streets.getById({ streetId: aid });
+              if (as?.name && normalizeForComparison(cleanStreetName(as.name)) === preferredNorm) return true;
+            }
+          }
+        }
+        return false;
+      };
+
       let bestPerpDist = Infinity, bestPerpProj = null;
-      let bestEndDist = Infinity, bestEndProj = null;
+      let bestAnyDist = Infinity, bestAnyProj = null;
 
       for (const seg of allSegments) {
-        // If a preferred street is specified, only snap to segments on that street
-        if (preferredStreetId && seg.primaryStreetId !== preferredStreetId) continue;
+        if (!matchesPreferredStreet(seg)) continue;
 
         const coords = seg.geometry?.coordinates;
         if (!coords || coords.length < 2) continue;
 
         for (let i = 0; i < coords.length - 1; i++) {
           const proj = projectOnSegment(lon, lat, coords[i][0], coords[i][1], coords[i+1][0], coords[i+1][1]);
-          const isPerpendicular = proj.t > 0.01 && proj.t < 0.99;
+          if (proj.dist < bestAnyDist) {
+            bestAnyDist = proj.dist;
+            bestAnyProj = proj;
+          }
+          const isPerpendicular = proj.t >= 0 && proj.t <= 1;
           if (isPerpendicular && proj.dist < bestPerpDist) {
             bestPerpDist = proj.dist;
             bestPerpProj = proj;
-          } else if (!isPerpendicular && proj.dist < bestEndDist) {
-            bestEndDist = proj.dist;
-            bestEndProj = proj;
           }
         }
       }
 
-      // Prefer true perpendicular; fall back to endpoint if none found
-      const bestProj = bestPerpProj || bestEndProj;
-      const bestDist = bestPerpProj ? bestPerpDist : bestEndDist;
+      // Prefer true perpendicular only as a close tie-breaker (within 5m);
+      // never let a far road (e.g. 95m) override a nearby road bend/vertex (e.g. 31m).
+      const usePerp = bestPerpProj && bestPerpDist <= bestAnyDist + 5;
+      const bestProj = usePerp ? bestPerpProj : bestAnyProj;
+      const bestDist = usePerp ? bestPerpDist : bestAnyDist;
 
       const maxDist = 100; // meters
       const offsetMeters = LS.getSnapDistance();
@@ -1807,10 +1836,8 @@
           let snapLon = feature.lon;
           let snapLat = feature.lat;
           if (LS.getSnapToRoad()) {
-            // Single click: snap to nearest segment regardless of street (visual position)
-            // Batch: snap to preferred street's segment only
-            const preferredForSnap = forceUseNearest ? null : streetId;
-            const snapResult = snapToNearestRoad(feature.lon, feature.lat, preferredForSnap);
+            // Always try snapping to the resolved street first (both single-click and batch)
+            const snapResult = snapToNearestRoad(feature.lon, feature.lat, streetId);
             if (snapResult) {
               snapLon = snapResult.lon;
               snapLat = snapResult.lat;
@@ -1820,7 +1847,7 @@
             // Batch — DON'T fall back to a foreign street: a far marker could stick
             // to a random road and visually lie next to it. Keep marker position.
             if (!snapResult && forceUseNearest) {
-              const fallbackSnap = snapToNearestRoad(feature.lon, feature.lat);
+              const fallbackSnap = snapToNearestRoad(feature.lon, feature.lat, null);
               if (fallbackSnap) {
                 snapLon = fallbackSnap.lon;
                 snapLat = fallbackSnap.lat;
