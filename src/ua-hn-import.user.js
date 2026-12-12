@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME UA-RPP
 // @namespace    https://github.com/EdjOne/house-number
-// @version     1.13.1
+// @version     1.13.2
 // @description  Швидкий імпорт RPP UA 🇺🇦
 // @author       EdjOne, Sapozhnik, Hermes Agent AI
 // @downloadURL  https://raw.githubusercontent.com/EdjOne/wme-ua-hn-import/main/src/ua-hn-import.user.js
@@ -274,25 +274,40 @@
     return dp[m][n] <= 2;
   }
 
-  // Find WME numeric street ID by street name (with fuzzy matching)
+  // Find WME numeric street ID by street name (with street-type & fuzzy matching)
   // If match via alternate street — returns the PRIMARY street ID
   function findWmeStreetId(streetName) {
     const allStreets = wmeSDK.DataModel.Streets.getAll();
-    const target = normalizeForComparison(cleanStreetName(streetName));
-    // First pass: exact/fuzzy match on primary name
+    // Pass 1: exact match on primary name
     for (const s of allStreets) {
-      if (fuzzyStreetMatch(normalizeForComparison(cleanStreetName(s.name || '')), target)) {
+      if (streetsMatchExact(s.name, streetName)) {
         return s.id;
       }
     }
-    // Second pass: match via alternate street → return primary street ID
+    // Pass 2: fuzzy match on primary name
+    for (const s of allStreets) {
+      if (streetsMatchFuzzy(s.name, streetName)) {
+        return s.id;
+      }
+    }
+    // Pass 3: exact match via alternate street → return primary street ID
     const allSegments = wmeSDK.DataModel.Segments.getAll();
     for (const seg of allSegments) {
       if (!seg.alternateStreetIds?.length) continue;
       for (const altId of seg.alternateStreetIds) {
         const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
-        if (fuzzyStreetMatch(normalizeForComparison(cleanStreetName(altStreet?.name || '')), target)) {
-          // Return the PRIMARY street of this segment, not the alternate
+        if (streetsMatchExact(altStreet?.name, streetName)) {
+          const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
+          if (primaryStreet) return primaryStreet.id;
+        }
+      }
+    }
+    // Pass 4: fuzzy match via alternate street → return primary street ID
+    for (const seg of allSegments) {
+      if (!seg.alternateStreetIds?.length) continue;
+      for (const altId of seg.alternateStreetIds) {
+        const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+        if (streetsMatchFuzzy(altStreet?.name, streetName)) {
           const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
           if (primaryStreet) return primaryStreet.id;
         }
@@ -304,11 +319,11 @@
   function snapToNearestRoad(lon, lat, preferredStreetId) {
     try {
       const allSegments = wmeSDK.DataModel.Segments.getAll();
-      let preferredNorm = '';
+      let preferredStreetName = '';
       if (preferredStreetId) {
         const prefStreet = wmeSDK.DataModel.Streets.getById({ streetId: preferredStreetId });
         if (prefStreet?.name) {
-          preferredNorm = normalizeForComparison(cleanStreetName(prefStreet.name));
+          preferredStreetName = prefStreet.name;
         }
       }
 
@@ -316,15 +331,15 @@
         if (!preferredStreetId) return true;
         if (seg.primaryStreetId === preferredStreetId) return true;
         if (seg.alternateStreetIds?.includes(preferredStreetId)) return true;
-        if (preferredNorm) {
+        if (preferredStreetName) {
           if (seg.primaryStreetId) {
             const ps = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-            if (ps?.name && normalizeForComparison(cleanStreetName(ps.name)) === preferredNorm) return true;
+            if (ps?.name && streetsMatchExact(ps.name, preferredStreetName)) return true;
           }
           if (seg.alternateStreetIds?.length) {
             for (const aid of seg.alternateStreetIds) {
               const as = wmeSDK.DataModel.Streets.getById({ streetId: aid });
-              if (as?.name && normalizeForComparison(cleanStreetName(as.name)) === preferredNorm) return true;
+              if (as?.name && streetsMatchExact(as.name, preferredStreetName)) return true;
             }
           }
         }
@@ -428,10 +443,12 @@
       const escapedType = type.replace(/\s/g, '\\s');
       // From end
       let regex = new RegExp('\\s+' + escapedType + '$', 'i');
-      normalized = normalized.replace(regex, '');
+      let next = normalized.replace(regex, '').trim();
+      if (next) normalized = next;
       // From start
-      regex = new RegExp('^' + escapedType + '\\s*', 'i');
-      normalized = normalized.replace(regex, '');
+      regex = new RegExp('^' + escapedType + '\\s+', 'i');
+      next = normalized.replace(regex, '').trim();
+      if (next) normalized = next;
     }
 
     // Remove extra whitespace
@@ -455,6 +472,59 @@
   function cleanStreetName(name) {
     if (!name) return name;
     return String(name).split('(')[0].trim();
+  }
+
+  // Canonical street type detection (order matters: explicit types before words like "набережна"/"узвіз" that can be street names after "вул.")
+  const STREET_TYPE_PATTERNS = [
+    { type: 'lane',       re: /(?:^|\s)(?:провулок(?=\s|$)|переулок(?=\s|$)|пров\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|пер\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|пров(?=\s|$))/i },
+    { type: 'avenue',     re: /(?:^|\s)(?:проспект(?=\s|$)|просп\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|пр-т(?=\s|$)|пр-кт(?=\s|$)|просп(?=\s|$))/i },
+    { type: 'blvd',       re: /(?:^|\s)(?:бульвар(?=\s|$)|бульв\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|б-р(?=\s|$)|бульв(?=\s|$))/i },
+    { type: 'square',     re: /(?:^|\s)(?:площа(?=\s|$)|площадь(?=\s|$)|пл\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9]))/i },
+    { type: 'maidan',     re: /(?:^|\s)(?:майдан(?=\s|$)|м-н(?=\s|$))/i },
+    { type: 'deadend',    re: /(?:^|\s)(?:тупик(?=\s|$)|туп\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|туп(?=\s|$))/i },
+    { type: 'passage',    re: /(?:^|\s)(?:проїзд(?=\s|$)|проезд(?=\s|$)|пр\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9]))/i },
+    { type: 'street',     re: /(?:^|\s)(?:вулиця(?=\s|$)|улица(?=\s|$)|вул\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|ул\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|вул(?=\s|$))/i },
+    { type: 'embankment', re: /(?:^|\s)(?:набережна(?=\s|$)|набережная(?=\s|$)|наб\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|наб(?=\s|$))/i },
+    { type: 'descent',    re: /(?:^|\s)(?:узвіз(?=\s|$)|спуск(?=\s|$)|узв\.(?=\s|$|[А-Яа-яІіЇїЄєҐґ0-9])|узв(?=\s|$))/i },
+    { type: 'highway',    re: /(?:^|\s)(?:шосе(?=\s|$)|шоссе(?=\s|$))/i },
+    { type: 'alley',      re: /(?:^|\s)(?:алея(?=\s|$)|аллея(?=\s|$))/i }
+  ];
+
+  function extractStreetType(name) {
+    if (!name) return null;
+    const cleaned = cleanStreetName(name).trim();
+    if (!cleaned) return null;
+    for (const { type, re } of STREET_TYPE_PATTERNS) {
+      if (re.test(cleaned)) {
+        // Ensure removing the type word still leaves an actual street name (e.g. standalone "Набережна" is a name, not a type)
+        const remainder = cleaned.replace(re, ' ').trim();
+        if (remainder) return type;
+      }
+    }
+    return null;
+  }
+
+  function areStreetTypesCompatible(nameA, nameB) {
+    const typeA = extractStreetType(nameA);
+    const typeB = extractStreetType(nameB);
+    if (!typeA || !typeB) return true;
+    return typeA === typeB;
+  }
+
+  function streetsMatchExact(nameA, nameB) {
+    if (!nameA || !nameB) return false;
+    if (!areStreetTypesCompatible(nameA, nameB)) return false;
+    const normA = normalizeForComparison(cleanStreetName(nameA));
+    const normB = normalizeForComparison(cleanStreetName(nameB));
+    return Boolean(normA && normB && normA === normB);
+  }
+
+  function streetsMatchFuzzy(nameA, nameB) {
+    if (!nameA || !nameB) return false;
+    if (!areStreetTypesCompatible(nameA, nameB)) return false;
+    const normA = normalizeForComparison(cleanStreetName(nameA));
+    const normB = normalizeForComparison(cleanStreetName(nameB));
+    return Boolean(normA && normB && fuzzyStreetMatch(normA, normB));
   }
 
   // Format street name for Waze: abbreviated status prefix first
@@ -622,10 +692,11 @@
                 houseNumber = normalizeHouseNumber(numMatch[1]);
               }
 
-              // Extract street - look for вул. or пров. or use last available line before number
+              // Extract street — preserve street type (вул., пров., просп., etc.) so вул. X and пров. X stay distinct
+              const WAZE_STREET_RE = /^(?:вул\.|пров\.|просп\.|бульв\.|пл\.|м-н(?=\s|$)|узв\.|наб\.|туп\.|пр\.|вулиця(?=\s|$)|провулок(?=\s|$)|проспект(?=\s|$)|бульвар(?=\s|$)|площа(?=\s|$)|майдан(?=\s|$)|узвіз(?=\s|$)|набережна(?=\s|$)|шосе(?=\s|$)|тупик(?=\s|$)|проїзд(?=\s|$)|алея(?=\s|$))/i;
               for (let i = nameParts.length - 2; i >= 0; i--) {
-                if (/^вул\.|^пров\./i.test(nameParts[i])) {
-                  street = nameParts[i].replace(/^(вул\.|пров\.)/i, '').trim();
+                if (WAZE_STREET_RE.test(nameParts[i])) {
+                  street = nameParts[i].replace(/^(вул\.|пров\.|просп\.|бульв\.|пл\.|узв\.|наб\.|туп\.|пр\.)\s*/i, '$1 ').trim();
                   break;
                 }
               }
@@ -1311,7 +1382,19 @@
       let bestCount = -1;
 
       selectedStreetNames.forEach(name => {
-        const sid = streets[name];
+        let sid = streets[name];
+        if (!sid) {
+          for (const [candidateId, rawName] of Object.entries(streetNames)) {
+            if (streetsMatchExact(name, rawName)) {
+              sid = candidateId;
+              break;
+            }
+          }
+        }
+        if (!sid) {
+          const matchFeat = lastFeatures.find(f => f.street && streetsMatchExact(name, f.streetRaw || ''));
+          if (matchFeat) sid = matchFeat.street;
+        }
         if (!sid) return;
         const count = lastFeatures.reduce(
           (n, f) => n + (f.street === sid ? 1 : 0),
@@ -1605,30 +1688,34 @@
           // Run this even when nearest segment is unnamed (useMarkerStreet=true) —
           // the marker's street might match an alternate on a nearby named segment.
           if (feature.streetRaw) {
-            const normalizedMarker = normalizeForComparison(cleanStreetName(feature.streetRaw));
             const allSegments = wmeSDK.DataModel.Segments.getAll();
             foundViaAlt = false;
+            // Pass 1: exact alternate match
             for (const seg of allSegments) {
               if (!seg.alternateStreetIds?.length || !seg.primaryStreetId) continue;
-              // Check if this segment has the marker's street as an alternate
               for (const altId of seg.alternateStreetIds) {
                 const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
-                if (altStreet?.name) {
-                  const normalizedAlt = normalizeForComparison(altStreet.name);
-                  // Exact match first
-                  if (!foundViaAlt && normalizedAlt === normalizedMarker) {
-                    const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                    if (primaryStreet?.name && normalizeForComparison(primaryStreet.name) !== normalizedMarker) {
-                      streetId = seg.primaryStreetId;
-                      foundViaAlt = true;
-                      console.log(`[UA-RPP] Marker street "${feature.streetRaw}" is alternate → using primary "${primaryStreet.name}"`);
-                      break;
-                    }
+                if (altStreet?.name && streetsMatchExact(altStreet.name, feature.streetRaw)) {
+                  const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
+                  if (primaryStreet?.name && !streetsMatchExact(primaryStreet.name, feature.streetRaw)) {
+                    streetId = seg.primaryStreetId;
+                    foundViaAlt = true;
+                    console.log(`[UA-RPP] Marker street "${feature.streetRaw}" is alternate → using primary "${primaryStreet.name}"`);
+                    break;
                   }
-                  // Fuzzy fallback
-                  if (!foundViaAlt && fuzzyStreetMatch(normalizedAlt, normalizedMarker)) {
+                }
+              }
+              if (foundViaAlt) break;
+            }
+            // Pass 2: fuzzy alternate match fallback
+            if (!foundViaAlt) {
+              for (const seg of allSegments) {
+                if (!seg.alternateStreetIds?.length || !seg.primaryStreetId) continue;
+                for (const altId of seg.alternateStreetIds) {
+                  const altStreet = wmeSDK.DataModel.Streets.getById({ streetId: altId });
+                  if (altStreet?.name && streetsMatchFuzzy(altStreet.name, feature.streetRaw)) {
                     const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                    if (primaryStreet?.name && !fuzzyStreetMatch(normalizeForComparison(primaryStreet.name), normalizedMarker)) {
+                    if (primaryStreet?.name && !streetsMatchFuzzy(primaryStreet.name, feature.streetRaw)) {
                       streetId = seg.primaryStreetId;
                       foundViaAlt = true;
                       console.log(`[UA-RPP] Marker street "${feature.streetRaw}" fuzzy-matched alternate → using primary "${primaryStreet.name}"`);
@@ -1636,50 +1723,46 @@
                     }
                   }
                 }
+                if (foundViaAlt) break;
               }
-              if (foundViaAlt) break;
             }
           }
           // If marker's street name matches a PRIMARY of any nearby segment and differs
           // from the nearest segment's street, prefer the marker's street (source data)
           if (feature.streetRaw && !useMarkerStreet && streetId === nearestStreetId && street?.name) {
-            const normalizedMarker = normalizeForComparison(cleanStreetName(feature.streetRaw));
-            const normalizedNearest = normalizeForComparison(street.name);
-            if (normalizedMarker !== normalizedNearest) {
+            if (!streetsMatchExact(feature.streetRaw, street.name)) {
               const allSegments = wmeSDK.DataModel.Segments.getAll();
               let foundCornerMatch = false;
+              // Pass 1: exact match
               for (const seg of allSegments) {
                 if (!seg.primaryStreetId) continue;
                 const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                if (primaryStreet?.name) {
-                  const normalizedPrimary = normalizeForComparison(primaryStreet.name);
-                  // Exact match first
-                  if (!foundCornerMatch && normalizedPrimary === normalizedMarker) {
-                    // Check distance — use min distance to any point of segment geometry
-                    let withinRange = false;
-                    if (feature.lat && feature.lon && seg.geometry?.coordinates?.length > 0) {
-                      const d = minDistanceToSegment(feature.lat, feature.lon, seg);
-                      if (d <= 0.3) withinRange = true;
-                    }
-                    if (withinRange) {
+                if (primaryStreet?.name && streetsMatchExact(primaryStreet.name, feature.streetRaw)) {
+                  if (feature.lat && feature.lon && seg.geometry?.coordinates?.length > 0) {
+                    const d = minDistanceToSegment(feature.lat, feature.lon, seg);
+                    if (d <= 0.3) {
                       streetId = seg.primaryStreetId;
                       foundCornerMatch = true;
                       console.log(`[UA-RPP] Marker street "${feature.streetRaw}" matches primary — using instead of nearest "${street.name}"`);
                       break;
                     }
                   }
-                  // Fuzzy fallback
-                  if (!foundCornerMatch && fuzzyStreetMatch(normalizedPrimary, normalizedMarker)) {
-                    let withinRange = false;
+                }
+              }
+              // Pass 2: fuzzy fallback
+              if (!foundCornerMatch) {
+                for (const seg of allSegments) {
+                  if (!seg.primaryStreetId) continue;
+                  const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
+                  if (primaryStreet?.name && streetsMatchFuzzy(primaryStreet.name, feature.streetRaw)) {
                     if (feature.lat && feature.lon && seg.geometry?.coordinates?.length > 0) {
                       const d = minDistanceToSegment(feature.lat, feature.lon, seg);
-                      if (d <= 0.3) withinRange = true;
-                    }
-                    if (withinRange) {
-                      streetId = seg.primaryStreetId;
-                      foundCornerMatch = true;
-                      console.log(`[UA-RPP] Marker street "${feature.streetRaw}" fuzzy-matched primary — using instead of nearest "${street.name}"`);
-                      break;
+                      if (d <= 0.3) {
+                        streetId = seg.primaryStreetId;
+                        foundCornerMatch = true;
+                        console.log(`[UA-RPP] Marker street "${feature.streetRaw}" fuzzy-matched primary — using instead of nearest "${street.name}"`);
+                        break;
+                      }
                     }
                   }
                 }
@@ -1692,19 +1775,14 @@
           // In single-click mode (forceUseNearest), skip this check — just use nearest segment street
           if (!forceUseNearest && feature.streetRaw && !useMarkerStreet && streetId === nearestStreetId && !foundViaAlt) {
             const nearestStreet = wmeSDK.DataModel.Streets.getById({ streetId: nearestStreetId });
-            if (nearestStreet?.name) {
-              const normalizedResolved = normalizeForComparison(cleanStreetName(nearestStreet.name));
-              const normalizedMarker = normalizeForComparison(cleanStreetName(feature.streetRaw));
-              if (!fuzzyStreetMatch(normalizedResolved, normalizedMarker)) {
-                feature.processed = true;
-                return reject(`Маркер "${feature.streetRaw}" — RPP буде створено на "${nearestStreet.name}". Пропускаємо, перевір вручну.`);
-              }
+            if (nearestStreet?.name && !streetsMatchFuzzy(nearestStreet.name, feature.streetRaw)) {
+              feature.processed = true;
+              return reject(`Маркер "${feature.streetRaw}" — RPP буде створено на "${nearestStreet.name}". Пропускаємо, перевір вручну.`);
             }
           }
 
           // If we already found a matching street via alternate names, skip this search
           if (useMarkerStreet && effectiveStreetName && !foundViaAlt) {
-            const normalizedMarkerStreet = normalizeForComparison(effectiveStreetName);
             const allSegments = wmeSDK.DataModel.Segments.getAll();
             const streetIds = new Set();
             for (const seg of allSegments) {
@@ -1719,7 +1797,7 @@
             // If so, use the PRIMARY street instead (e.g. "Малинова" → "Івана Дзюби")
             for (const id of streetIds) {
               const wmeStreet = wmeSDK.DataModel.Streets.getById({ streetId: id });
-              if (wmeStreet?.name && normalizeForComparison(wmeStreet.name) === normalizedMarkerStreet) {
+              if (wmeStreet?.name && streetsMatchExact(wmeStreet.name, effectiveStreetName)) {
                 // Check if this street ID is an alternate of a nearby segment
                 let foundPrimary = false;
                 for (const seg of allSegments) {
@@ -1750,64 +1828,29 @@
             if (!foundMatchingStreet) {
               for (const id of streetIds) {
                 const wmeStreet = wmeSDK.DataModel.Streets.getById({ streetId: id });
-                if (wmeStreet?.name) {
-                  const wmeNorm = normalizeForComparison(wmeStreet.name);
-                  if (fuzzyStreetMatch(wmeNorm, normalizedMarkerStreet)) {
-                    // Same logic: if alternate → use primary
-                    let foundPrimary = false;
-                    for (const seg of allSegments) {
-                      if (seg.primaryStreetId === id) continue;
-                      if (!seg.alternateStreetIds?.length) continue;
-                      if (seg.alternateStreetIds.includes(id)) {
-                        const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                        if (primaryStreet?.name) {
-                          streetId = seg.primaryStreetId;
-                          foundMatchingStreet = true;
-                          foundPrimary = true;
-                          console.log('[UA-RPP] Fuzzy useMarker: ', wmeStreet.name, '≈', effectiveStreetName, '→ primary', primaryStreet.name);
-                          break;
-                        }
+                if (wmeStreet?.name && streetsMatchFuzzy(wmeStreet.name, effectiveStreetName)) {
+                  // Same logic: if alternate → use primary
+                  let foundPrimary = false;
+                  for (const seg of allSegments) {
+                    if (seg.primaryStreetId === id) continue;
+                    if (!seg.alternateStreetIds?.length) continue;
+                    if (seg.alternateStreetIds.includes(id)) {
+                      const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
+                      if (primaryStreet?.name) {
+                        streetId = seg.primaryStreetId;
+                        foundMatchingStreet = true;
+                        foundPrimary = true;
+                        console.log('[UA-RPP] Fuzzy useMarker: ', wmeStreet.name, '≈', effectiveStreetName, '→ primary', primaryStreet.name);
+                        break;
                       }
                     }
-                    if (!foundPrimary) {
-                      streetId = id;
-                      foundMatchingStreet = true;
-                      console.log('[UA-RPP] Fuzzy match:', wmeStreet.name, '≈', effectiveStreetName);
-                    }
-                    break;
                   }
-                }
-              }
-            }
-            if (!foundMatchingStreet) {
-              // Last resort: try cleanStreetName on WME names too (remove parentheses)
-              for (const id of streetIds) {
-                const wmeStreet = wmeSDK.DataModel.Streets.getById({ streetId: id });
-                if (wmeStreet?.name) {
-                  const wmeNorm = normalizeForComparison(cleanStreetName(wmeStreet.name));
-                  if (wmeNorm === normalizedMarkerStreet || fuzzyStreetMatch(wmeNorm, normalizedMarkerStreet)) {
-                    let foundPrimary = false;
-                    for (const seg of allSegments) {
-                      if (seg.primaryStreetId === id) continue;
-                      if (!seg.alternateStreetIds?.length) continue;
-                      if (seg.alternateStreetIds.includes(id)) {
-                        const primaryStreet = wmeSDK.DataModel.Streets.getById({ streetId: seg.primaryStreetId });
-                        if (primaryStreet?.name) {
-                          streetId = seg.primaryStreetId;
-                          foundMatchingStreet = true;
-                          foundPrimary = true;
-                          console.log('[UA-RPP] Cleaned useMarker:', wmeStreet.name, '→', effectiveStreetName, '→ primary', primaryStreet.name);
-                          break;
-                        }
-                      }
-                    }
-                    if (!foundPrimary) {
-                      streetId = id;
-                      foundMatchingStreet = true;
-                      console.log('[UA-RPP] Cleaned match:', wmeStreet.name, '→', effectiveStreetName);
-                    }
-                    break;
+                  if (!foundPrimary) {
+                    streetId = id;
+                    foundMatchingStreet = true;
+                    console.log('[UA-RPP] Fuzzy match:', wmeStreet.name, '≈', effectiveStreetName);
                   }
+                  break;
                 }
               }
             }

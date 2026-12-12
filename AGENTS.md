@@ -45,7 +45,7 @@ python3 wme_bot.py --api
 ├── wme_bot.py                # Telegram бот + API
 ├── repo/                     # код Словении (оригинал)
 ├── src/
-`├── ua-hn-import.user.js  # v1.13.1`
+`├── ua-hn-import.user.js  # v1.13.2`
 ```
 
 ## ✅ Статус
@@ -193,3 +193,4 @@ python3 wme_bot.py --api
 - **v1.12.11**: Батч-створення RPP (Alt+click) — тільки для L5/L6. Для нижчих рівнів Alt+click не створює нічого + попередження. У панелі — статус доступу до батчу. Рівень: `wmeSDK.State.getUserInfo().rank + 1` (SDK rank 0-based).
 - **v1.13.0**: SDK-рефакторинг: власні DOM-тости замість неіснуючого wmeSDK.Notifications; Venues.updateAddress через addressData; lockRank без setTimeout; LayerSwitcher-чекбокс; removeAllFeaturesFromLayer; getPixelFromLonLat/getMapViewportElement замість DOM-офсетів; State.isReady + wme-ready; @match лише редактор; GM_xmlhttpRequest для Visicom; GM_setClipboard; фікси restrictionsDiv/statusDiv, міста в тултипі, mousedown-перевірки. Номер: «цифра-тире-літера» → без тире (12-А → 12А).
 - **v1.13.1**: Фікс snap-to-road: при одинарному кліку спочатку притягує до знайденої вулиці (з фолбеком на найближчий сегмент, якщо в 100м її немає); прибрано «сліпу зону» на вигинах/вершинах геометрії дороги (далекий перпендикуляр на чужій вулиці більше не перебиває ближчу вершину своєї дороги); оновлено @updateURL/@downloadURL на прямий raw.githubusercontent.com.
+- **v1.13.2**: Розрізнення типів вулиць (вул. vs пров. vs просп. тощо): Waze-парсер зберігає префікс типу вулиці (не зливає вул. Х та пров. Х при дедуплікації, батчі, копіюванні й у тултипі); додано extractStreetType / streetsMatchExact / streetsMatchFuzzy для всіх перевірок у createSingleRPP, snapToNearestRoad та onSelectionChanged; захист normalizeForComparison для назв на кшталт «вул. Набережна».
