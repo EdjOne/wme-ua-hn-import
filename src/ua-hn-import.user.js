@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         WME UA-RPP
 // @namespace    https://github.com/EdjOne/house-number
-// @version     1.12.11
+// @version     1.13.0
 // @description  Швидкий імпорт RPP UA 🇺🇦
 // @author       EdjOne, Sapozhnik, Hermes Agent AI
 // @downloadURL  https://github.com/EdjOne/wme-ua-hn-import/raw/refs/heads/main/src/ua-hn-import.user.js
@@ -10,13 +10,13 @@
 // @icon64       data:image/svg+xml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCA5NiA5NiI+PHBvbHlnb24gZmlsbD0iI2ViOTMzYiIgcG9pbnRzPSI0OCwwIDAsOTYgOTYsOTYiLz48L3N2Zz4=
 // @match        https://www.waze.com/editor*
 // @match        https://www.waze.com/*/editor*
-// @match        https://beta.waze.com/*
-// @match        https://livemap.waze.com/*
-// @match        https://www.waze.com/*
+// @match        https://beta.waze.com/editor*
+// @match        https://beta.waze.com/*/editor*
 // @exclude      https://www.waze.com/user/editor*
 // @connect      stat.waze.com.ua
 // @connect      api.visicom.ua
 // @connect      api.openstreetmap.org
+// @grant        unsafeWindow
 // @grant        GM_xmlhttpRequest
 // @grant        GM_setClipboard
 // @grant        GM_info
@@ -33,7 +33,7 @@
  * Projection: WGS84 (EPSG:4326) — no reprojection needed
  */
 
-/* global I18n, getWmeSdk, unsafeWindow */
+/* global getWmeSdk, unsafeWindow */
 
 (function () {
   'use strict';
@@ -41,7 +41,6 @@
   let wmeSDK;
   const SDK_LAYER_NAME = 'qhnua-sdk';
   const MAX_CLICK_DISTANCE_PX = 35;
-  const MAX_RPP_CONFLICT_DISTANCE = 0.001; // ~111 meters at 49° latitude
   const BATCH_MIN_EDITOR_LEVEL = 5; // batch (Alt+click) only for L5+ editors
 
   const UA_BUFFER_DEFAULT = 200; // reduced radius to avoid timeouts
@@ -108,14 +107,33 @@
     setCreatePOI(v)   { localStorage.setItem('qhnua-create-poi', v ? '1' : '0'); }
   };
 
+  function showDomToast(text, type = 'info') {
+    let container = document.getElementById('qhnua-toasts');
+    if (!container) {
+      container = document.createElement('div');
+      container.id = 'qhnua-toasts';
+      container.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:99999;display:flex;flex-direction:column;gap:6px;pointer-events:none;';
+      document.body.appendChild(container);
+    }
+    const bgMap = {
+      error: '#c62828',
+      warning: '#ef6c00',
+      success: '#2e7d32',
+      info: '#333'
+    };
+    const el = document.createElement('div');
+    el.textContent = text;
+    el.style.cssText = `background:${bgMap[type] || bgMap.info};color:#fff;padding:10px 16px;border-radius:8px;font-size:13px;box-shadow:0 2px 10px rgba(0,0,0,0.3);opacity:0;transition:opacity 0.3s;max-width:340px;word-break:break-word;`;
+    container.appendChild(el);
+    requestAnimationFrame(() => { el.style.opacity = '1'; });
+    setTimeout(() => {
+      el.style.opacity = '0';
+      setTimeout(() => el.remove(), 300);
+    }, 3500);
+  }
+
   const toast = (msg, type = 'info') => {
-    // Always use WME notifications when available
-    try {
-      if (wmeSDK?.Notifications?.show) {
-        wmeSDK.Notifications.show({ text: msg, type, timeout: 3500 });
-      }
-    } catch (_) {}
-    // Also log to console
+    showDomToast(msg, type);
     console.info(`[UA-RPP] ${msg}`);
   };
 
@@ -136,24 +154,8 @@
     return getEditorLevel() >= BATCH_MIN_EDITOR_LEVEL;
   }
 
-  // Custom DOM toast — guaranteed to show even if WME Notifications fail
   function showCopyToast(text) {
-    // Try WME toast in background mode (no type)
-    try {
-      if (wmeSDK?.Notifications?.show) {
-        wmeSDK.Notifications.show({ text, timeout: 4000 });
-      }
-    } catch (_) {}
-    // Plus DOM toast as guaranteed fallback
-    const el = document.createElement('div');
-    el.textContent = text;
-    el.style.cssText = 'position:fixed;bottom:20px;right:20px;z-index:99999;background:#333;color:#fff;padding:12px 20px;border-radius:8px;font-size:14px;box-shadow:0 2px 10px rgba(0,0,0,0.3);opacity:0;transition:opacity 0.3s;pointer-events:none;';
-    document.body.appendChild(el);
-    requestAnimationFrame(() => { el.style.opacity = '1'; });
-    setTimeout(() => {
-      el.style.opacity = '0';
-      setTimeout(() => el.remove(), 300);
-    }, 3000);
+    showDomToast(text, 'success');
   }
 
   // Check for existing venue with same houseNumber + streetId (RPP duplicate detection)
@@ -471,6 +473,10 @@
 
   function copyToClipboard(text) {
     try {
+      if (typeof GM_setClipboard === 'function') {
+        GM_setClipboard(text, 'text');
+        return;
+      }
       if (navigator?.clipboard?.writeText) {
         navigator.clipboard.writeText(text);
       } else {
@@ -491,6 +497,7 @@
 // Normalize house number: fix fractions and letter case
   // - Fix "7/ 1" → "7/1" (remove space before /)
   // - Fix incomplete fraction "2/" → "2/1"
+  // - "12-А" / "12 - а" / "12–Б" → "12А" (dash between digit and single letter removed)
   // - Letter numbers: uppercase Cyrillic except І, З, О → lowercase і, з, о
   // - No space between digit and letter: "2А" not "2 А"
   function normalizeHouseNumber(num) {
@@ -502,6 +509,9 @@
     
     // Fix incomplete fraction: "2/" → "2/1"
     normalized = normalized.replace(/\/$/, '/1');
+    
+    // "12-А" / "12 - а" / "12–Б" → "12А" (dash between digit and single letter removed)
+    normalized = normalized.replace(/(\d)\s*[-‐‑‒–—]\s*([A-Za-zА-Яа-яІіЇїЄєҐґ])(?![A-Za-zА-Яа-яІіЇїЄєҐґ])/g, '$1$2');
     
     // Ensure no space between digit and letter: "2 А" → "2А"
     normalized = normalized.replace(/(\d)\s+([А-Яа-яІіЇїЄєҐґ])/g, '$1$2');
@@ -522,22 +532,6 @@
     return sel.ids
       .map(id => wmeSDK.DataModel.Segments.getById({ segmentId: id }))
       .filter(Boolean);
-  }
-
-  // Check if a house number has a nearby RPP within threshold distance
-  // Returns true if: different number nearby (conflict) OR same number nearby (already exists)
-  function hasConflict(hn, wx, wy, entry) {
-    if (!entry?.items?.length) return false;
-    for (const it of entry.items) {
-      if (!it || it.x == null || it.y == null) continue;
-      const dx = wx - it.x, dy = wy - it.y;
-      if (dx * dx + dy * dy <= MAX_RPP_CONFLICT_DISTANCE * MAX_RPP_CONFLICT_DISTANCE) {
-        // Same number nearby = already exists on map
-        // Different number nearby = conflict (too close)
-        return true;
-      }
-    }
-    return false;
   }
 
 
@@ -594,7 +588,7 @@
               if (lastLine.includes('б/н') || lastLine.includes('без номера')) {
                 continue;
               }
-              const numMatch = normalizedLine.match(/(?:ділянка|масив|діл\.|буд\.|кв\.|№)?\s*(\d+(?:\/\d+)?[а-яА-Я]?)/i);
+              const numMatch = normalizedLine.match(/(?:ділянка|масив|діл\.|буд\.|кв\.|№)?\s*(\d+(?:\/\d+)?(?:\s*[-‐‑‒–—]?\s*[а-яА-ЯіІїЇєЄґҐ](?![а-яА-ЯіІїЇєЄґҐ]))?)/i);
               if (numMatch) {
                 houseNumber = normalizeHouseNumber(numMatch[1]);
               }
@@ -690,7 +684,7 @@
 
       console.log('[Visicom] Request URL:', url + '?' + params);
 
-      GM.xmlHttpRequest({
+      GM_xmlhttpRequest({
         method: 'GET',
         url: url + '?' + params,
         responseType: 'json',
@@ -1032,13 +1026,14 @@
     let streetNames = {};
     let streets = {};
     let lastFeatures = [];
-    let lastSdkFeatureIds = [];
     let isLoading = false;
     let currentLoadId = 0;
     let userWantsLayerVisible = false;
     let streetNameSpan = null;
     let currentStreetDiv = null;
+    let statusDiv = null;
     let restrictionsDiv = null;
+    let chkVisRef = null;
     
     // Last restriction reason when RPP cannot be added
     let lastRestriction = null;
@@ -1055,30 +1050,18 @@
     let _holdHandled = false;
     let _mouseDownPos = null;
     let _currentMousePos = { x: 0, y: 0 };
-    let _mapOffset = null;
-
-    function _getMapOffset() {
-      if (_mapOffset) return _mapOffset;
-      const mapEl = document.querySelector('#map-container, #WazeMap, .ol-viewport, .map-container') || document.body;
-      const rect = mapEl.getBoundingClientRect();
-      _mapOffset = { x: rect.left, y: rect.top };
-      return _mapOffset;
-    }
 
     function _findFeatureAt(clientX, clientY) {
       if (!lastFeatures.length) return null;
-      const off = _getMapOffset();
-      const mapX = clientX - off.x;
-      const mapY = clientY - off.y;
       const MAX_PX = MAX_CLICK_DISTANCE_PX;
       const MAX_PX_SQ = MAX_PX * MAX_PX;
       let best = null, bestDist = Infinity;
       for (const f of lastFeatures) {
         if (f.lon == null || f.lat == null || isNaN(f.lon) || isNaN(f.lat)) continue;
-        const px = wmeSDK.Map.getMapPixelFromLonLat({ lonLat: { lon: f.lon, lat: f.lat } });
+        const px = wmeSDK.Map.getPixelFromLonLat({ lonLat: { lon: f.lon, lat: f.lat } });
         if (!px) continue;
-        const dx = px.x - mapX;
-        const dy = px.y - mapY;
+        const dx = px.x - clientX;
+        const dy = px.y - clientY;
         const d2 = dx * dx + dy * dy;
         if (d2 <= MAX_PX_SQ && d2 < bestDist) {
           bestDist = d2;
@@ -1108,7 +1091,7 @@
       _mouseDownPos = { x: e.clientX ?? e.x, y: e.clientY ?? e.y };
 
       if (e.altKey) return;
-      if (!lastFeatures.length || !_mouseDownPos.x == null) return;
+      if (!lastFeatures.length || _mouseDownPos.x == null) return;
 
       _holdBannerTimer = setTimeout(() => {
         const feat = _findFeatureAt(_currentMousePos.x, _currentMousePos.y);
@@ -1121,7 +1104,7 @@
         _holdBannerVisible = true;
         const wazeStreet = formatStreetForWaze(streetName);
 
-        const markerPx = wmeSDK.Map.getMapPixelFromLonLat({
+        const markerPx = wmeSDK.Map.getPixelFromLonLat({
           lonLat: { lon: feat.lon, lat: feat.lat }
         });
         if (!markerPx) return;
@@ -1171,10 +1154,6 @@
 
     let applyFeatureFilter = () => {};
 
-    try {
-      I18n.translations[I18n.currentLocale()].layers.name['quick-rpp-ua-importer'] = 'Quick RPP Importer (UA)';
-    } catch (_) {}
-
     wmeSDK.Map.addLayer({
       layerName: SDK_LAYER_NAME,
       zIndexing: true,
@@ -1221,6 +1200,13 @@
     });
     wmeSDK.Map.setLayerVisibility({ layerName: SDK_LAYER_NAME, visibility: false });
 
+    const LAYER_CHECKBOX_NAME = 'UA-RPP (адреси)';
+    try {
+      wmeSDK.LayerSwitcher.addLayerCheckbox({ name: LAYER_CHECKBOX_NAME, isChecked: LS.getLayerVisible() });
+    } catch (e) {
+      console.warn('[UA-RPP] LayerSwitcher.addLayerCheckbox failed:', e);
+    }
+
     let lastComputedVisibility = false;
     function updateLayerVisibility() {
       const currentZoom = wmeSDK.Map.getZoomLevel();
@@ -1232,9 +1218,29 @@
       wmeSDK.Map.setLayerVisibility({ layerName: SDK_LAYER_NAME, visibility: shouldBeVisible });
 
       if (userWantsLayerVisible && !shouldBeVisible && lastFeatures.length > 0) {
-        toast('Наблизьте до рівня 18+, щоб побачити номери будинків', 'info');
+        toast('Наблизьте до рівня 17+, щоб побачити номери будинків', 'info');
       }
     }
+
+    function setUserLayerVisible(v) {
+      userWantsLayerVisible = Boolean(v);
+      LS.setLayerVisible(userWantsLayerVisible);
+      if (chkVisRef) {
+        if (userWantsLayerVisible) chkVisRef.setAttribute('checked', '');
+        else chkVisRef.removeAttribute('checked');
+      }
+      try {
+        wmeSDK.LayerSwitcher.setLayerCheckboxChecked({ name: LAYER_CHECKBOX_NAME, isChecked: userWantsLayerVisible });
+      } catch (_) {}
+      updateLayerVisibility();
+    }
+
+    wmeSDK.Events.on({
+      eventName: 'wme-layer-checkbox-toggled',
+      eventHandler: ({ name, checked }) => {
+        if (name === LAYER_CHECKBOX_NAME) setUserLayerVisible(checked);
+      }
+    });
 
     wmeSDK.Events.on({ eventName: 'wme-map-zoom-changed', eventHandler: updateLayerVisibility });
     wmeSDK.Events.on({ eventName: 'wme-map-move-end', eventHandler: updateLayerVisibility });
@@ -1362,45 +1368,41 @@
     wmeSDK.Events.on({ eventName: 'wme-map-mouse-click', eventHandler: handleMapClick });
 
     // Tooltip for hover info
-    const mapContainer = document.querySelector('#map-container, #WazeMap, .ol-viewport, .map-container, canvas') || document.body;
     const tooltipEl = document.createElement('div');
     tooltipEl.id = 'qhnua-tooltip';
     tooltipEl.style.cssText = 'position:fixed;top:0;left:0;transform:translate(0,0);z-index:10000;background:rgba(0,0,0,0.85);color:#fff;padding:6px 10px;border-radius:4px;font-size:12px;pointer-events:none;white-space:nowrap;display:none;';
     document.body.appendChild(tooltipEl);
 
-    let hoverHideTimer = null;
     function handleMouseMove(evt) {
       if (!lastFeatures.length) { tooltipEl.style.display = 'none'; return; }
       const x = evt.x;
       const y = evt.y;
-      const cx = evt.clientX;
-      const cy = evt.clientY;
       if (x == null || y == null) return;
 
       let found = null;
-      let foundPx = null;
       for (const f of lastFeatures) {
         if (f.lon == null || f.lat == null) continue;
         const fPx = wmeSDK.Map.getMapPixelFromLonLat({ lonLat: { lon: f.lon, lat: f.lat } });
         if (!fPx) continue;
         const d = Math.hypot(fPx.x - x, fPx.y - y);
-        if (d <= 30 && d < 200) { found = f; foundPx = fPx; break; }
+        if (d <= 30 && d < 200) { found = f; break; }
       }
 
       if (found) {
-        const city = found.settlement || '';
-        const street = found.streetRaw || found.settlement || '';
+        const city = found.city || '';
+        const street = found.streetRaw || found.city || '';
         const num = found.houseNumberRaw || found.number || '';
         const source = found.source || '';
         const sourceLabels = { 'waze': 'Waze', 'visicom': 'Visicom', 'osm': 'OSM' };
         const sourceText = sourceLabels[source] || source;
-        tooltipEl.innerHTML = `${city ? city + '<br>' : ''}<b>${sourceText}</b>: ${street || '—'}${num ? ', ' + num : ''}`;
-        // Position tooltip at marker (transform uses screen coordinates for position:fixed)
-        const vpRect = mapContainer.getBoundingClientRect();
-        const sx = vpRect.left + foundPx.x + 15;
-        const sy = vpRect.top + foundPx.y - 45;
-        tooltipEl.style.transform = `translate(${sx}px, ${sy}px)`;
-        tooltipEl.style.display = 'block';
+        tooltipEl.innerHTML = `${city ? escapeHtml(city) + '<br>' : ''}<b>${escapeHtml(sourceText)}</b>: ${escapeHtml(street || '—')}${num ? ', ' + escapeHtml(num) : ''}`;
+        const sp = wmeSDK.Map.getPixelFromLonLat({ lonLat: { lon: found.lon, lat: found.lat } });
+        if (sp) {
+          tooltipEl.style.transform = `translate(${sp.x + 15}px, ${sp.y - 45}px)`;
+          tooltipEl.style.display = 'block';
+        } else {
+          tooltipEl.style.display = 'none';
+        }
       } else {
         tooltipEl.style.display = 'none';
       }
@@ -1454,12 +1456,30 @@
 
         function createSingleRPP(feature, silent, forceUseNearest) {
           if (feature.processed) return null;
+          if (!wmeSDK.Editing.isEditingAllowed()) {
+            const msg = 'Редагування зараз недоступне (режим перегляду/знімка)';
+            if (!silent) toast(msg, 'warning');
+            else console.warn('[UA-RPP]', msg);
+            return null;
+          }
           if (typeof feature.lat !== 'number' || typeof feature.lon !== 'number' || isNaN(feature.lat) || isNaN(feature.lon)) {
             if (!silent) console.warn('[UA-RPP] Invalid coordinates for feature:', feature);
             return null;
           }
 
           const houseNumber = normalizeHouseNumber(feature.number);
+          const reject = (msg) => {
+            if (!silent) {
+              toast(msg, 'warning');
+              lastRestriction = { number: houseNumber, reason: msg };
+              if (restrictionsDiv) {
+                restrictionsDiv.innerHTML = `<i class="fa fa-exclamation-triangle"></i> <b>Пропущено:</b> ${escapeHtml(houseNumber)} — ${escapeHtml(msg)}`;
+              }
+            } else {
+              console.warn('[UA-RPP]', msg);
+            }
+            return null;
+          };
           const featureLon = feature.lon;
           const featureLat = feature.lat;
 
@@ -1499,10 +1519,7 @@
           }
 
           if (!nearestStreetId) {
-            const msg = 'Не знайдено сегментів поруч з цим маркером';
-            if (!silent) toast(msg, 'warning');
-            else console.warn('[UA-RPP]', msg);
-            return null;
+            return reject('Не знайдено сегментів поруч з цим маркером');
           }
 
           // Check if street has a name (RPP cannot be created without street name)
@@ -1524,16 +1541,10 @@
                 // Will enter useMarkerStreet path below
                 console.log('[UA-RPP] No named segment, will use marker street:', feature.streetRaw);
               } else {
-                const msg = 'Сегмент "Дорога без назви" — RPP не можна створити';
-                if (!silent) toast(msg, 'warning');
-                else console.warn('[UA-RPP]', msg);
-                return null;
+                return reject('Сегмент "Дорога без назви" — RPP не можна створити');
               }
             } else {
-              const msg = 'Сегмент "Дорога без назви" — RPP не можна створити';
-              if (!silent) toast(msg, 'warning');
-              else console.warn('[UA-RPP]', msg);
-              return null;
+              return reject('Сегмент "Дорога без назви" — RPP не можна створити');
             }
           }
 
@@ -1546,10 +1557,7 @@
               effectiveStreetName = feature.streetRaw;
               useMarkerStreet = true;
             } else {
-              const msg = 'Сегмент без назви вулиці — RPP не можна створити';
-              if (!silent) toast(msg, 'warning');
-              else console.warn('[UA-RPP]', msg);
-              return null;
+              return reject('Сегмент без назви вулиці — RPP не можна створити');
             }
           }
 
@@ -1659,11 +1667,8 @@
               const normalizedResolved = normalizeForComparison(cleanStreetName(nearestStreet.name));
               const normalizedMarker = normalizeForComparison(cleanStreetName(feature.streetRaw));
               if (!fuzzyStreetMatch(normalizedResolved, normalizedMarker)) {
-                const msg = `Маркер "${feature.streetRaw}" — RPP буде створено на "${nearestStreet.name}". Пропускаємо, перевір вручну.`;
-                if (!silent) toast(msg, 'warning');
-                else console.warn('[UA-RPP]', msg);
                 feature.processed = true;
-                return null;
+                return reject(`Маркер "${feature.streetRaw}" — RPP буде створено на "${nearestStreet.name}". Пропускаємо, перевір вручну.`);
               }
             }
           }
@@ -1783,28 +1788,19 @@
                 // Check if nearest street is unnamed — still abort in that case
                 const nearestStreetName = (wmeSDK.DataModel.Streets.getById({ streetId: nearestStreetId })?.name || '').toLowerCase().trim();
                 if (/^(unnamed road|дорога без назви|дорога без імені|—|без назви)$/i.test(nearestStreetName)) {
-                  const msg = 'Не знайдено вулиці з назвою біля маркера';
-                  if (!silent) toast(msg, 'warning');
-                  else console.warn('[UA-RPP]', msg);
-                  return null;
+                  return reject('Не знайдено вулиці з назвою біля маркера');
                 }
                 streetId = nearestStreetId;
                 console.log(`[UA-RPP] useMarker: no match for "${effectiveStreetName}", using nearest segment street`);
               } else {
-                const msg = `Не знайдено вулиці "${effectiveStreetName}" в радіусі 300м`;
-                if (!silent) toast(msg, 'warning');
-                else console.warn('[UA-RPP]', msg);
-                return null;
+                return reject(`Не знайдено вулиці "${effectiveStreetName}" в радіусі 500м`);
               }
             }
           }
 
           // Check for duplicates before creating
           if (LS.getNoDuplicates() && hasDuplicate(houseNumber, streetId, true)) {
-            const msg = 'RPP з таким номером вже існує на цій вулиці';
-            if (!silent) toast(msg, 'warning');
-            else console.warn('[UA-RPP]', msg);
-            return null;
+            return reject('RPP з таким номером вже існує на цій вулиці');
           }
 
           // --- Snap to road logic ---
@@ -1840,6 +1836,8 @@
             coordinates: [snapLon, snapLat]
           };
 
+          const wantLock = LS.getLockRank2() && (wmeSDK.State.getUserInfo()?.rank ?? 0) >= 1;
+
           // Create venue(s): RPP only or POI + RPP depending on checkbox
           const createVenue = (residential, geometryOverride, entryPointCoords) => {
             const g = geometryOverride || geometry;
@@ -1854,8 +1852,10 @@
             });
             wmeSDK.DataModel.Venues.updateAddress({
               venueId: String(vid),
-              houseNumber: houseNumber,
-              streetId: streetId
+              addressData: {
+                houseNumber: houseNumber,
+                streetId: streetId
+              }
             });
             if (residential) {
               wmeSDK.DataModel.Venues.updateVenueIsResidential({
@@ -1873,51 +1873,43 @@
                 point: { type: 'Point', coordinates: entryPointCoords || coords }
               }]
             });
+            if (wantLock) {
+              try {
+                wmeSDK.DataModel.Venues.updateVenue({
+                  venueId: String(vid),
+                  lockRank: 1
+                });
+              } catch (e) {
+                console.warn('[UA-RPP] lock failed, retrying', e);
+                setTimeout(() => {
+                  try {
+                    const v = wmeSDK.DataModel.Venues.getById({ venueId: String(vid) });
+                    if (v && v.lockRank < 1) {
+                      wmeSDK.DataModel.Venues.updateVenue({
+                        venueId: String(vid),
+                        lockRank: 1
+                      });
+                    }
+                  } catch (e2) {
+                    console.warn('[UA-RPP] Could not lock venue', vid, e2);
+                  }
+                }, 500);
+              }
+            }
             return vid;
           };
 
           let venueId;
-          let venueIds = [];
           if (LS.getCreatePOI()) {
             const poiOffset = -0.000026;
             const poiGeometry = {
               type: 'Point',
               coordinates: [snapLon + poiOffset, snapLat]
             };
-            const rppId = createVenue(true);                // RPP first
-            venueIds.push(rppId);
+            createVenue(true);                // RPP first
             venueId = createVenue(false, poiGeometry, [snapLon, snapLat]);      // POI second
-            venueIds.push(venueId);
           } else {
             venueId = createVenue(true);
-            venueIds = [venueId];
-          }
-
-          // Lock all venues to level 2 if enabled and user has rank > 0
-          if (LS.getLockRank2() && wmeSDK.State?.getUserInfo) {
-            try {
-              const userInfo = wmeSDK.State.getUserInfo();
-              if (userInfo?.rank > 0) {
-                setTimeout(() => {
-                  for (const vid of venueIds) {
-                    try {
-                      const venue = wmeSDK.DataModel.Venues.getById({ venueId: String(vid) });
-                      if (venue && venue.lockRank < 1) {
-                        wmeSDK.DataModel.Venues.updateVenue({
-                          venueId: String(vid),
-                          lockRank: 1
-                        });
-                        console.log('[UA-RPP] Locked venue to level 2:', vid);
-                      }
-                    } catch (e2) {
-                      console.warn('[UA-RPP] Could not lock venue', vid, e2);
-                    }
-                  }
-                }, 500);
-              }
-            } catch (e) {
-              console.warn('[UA-RPP] Could not lock venue:', e);
-            }
           }
 
           // Select the new venue to open edit panel
@@ -1951,7 +1943,7 @@
             toast(err.message || 'Помилка додавання RPP', 'error');
             lastRestriction = { number: normalizeHouseNumber(feature.number), reason: err.message };
             if (restrictionsDiv) {
-              restrictionsDiv.innerHTML = `<i class="fa fa-exclamation-triangle"></i> <b>Помилка:</b> ${normalizeHouseNumber(feature.number)} — ${err.message}`;
+              restrictionsDiv.innerHTML = `<i class="fa fa-exclamation-triangle"></i> <b>Помилка:</b> ${escapeHtml(normalizeHouseNumber(feature.number))} — ${escapeHtml(err.message || 'невідома помилка')}`;
             }
           }
         }
@@ -2097,12 +2089,15 @@
     const loading = document.createElement('div');
     loading.style.position = 'absolute';
     loading.style.bottom = '35px';
+    loading.style.left = '0';
     loading.style.width = '100%';
+    loading.style.zIndex = '1000';
     loading.style.pointerEvents = 'none';
     loading.style.display = 'none';
     loading.innerHTML =
       '<div style="margin:0 auto; max-width:300px; text-align:center; background:rgba(0, 0, 0, 0.5); color:white; border-radius:3px; padding:5px 15px;"><i class="fa fa-pulse fa-spinner"></i> Завантаження адрес...</div>';
-    document.getElementById('map').appendChild(loading);
+    const loadingHost = (() => { try { return wmeSDK.Map.getMapViewportElement(); } catch (_) { return null; } })() || document.getElementById('map') || document.body;
+    loadingHost.appendChild(loading);
 
     wmeSDK.Sidebar.registerScriptTab().then(({ tabLabel, tabPane }) => {
       tabLabel.innerText = '▲ UA-RPP';
@@ -2150,9 +2145,10 @@
       const btnLoadLabel = tabPane.querySelector('#hn-load-label');
       const btnClear     = tabPane.querySelector('#hn-clear');
       const chkVis = tabPane.querySelector('#hn-toggle');
+      chkVisRef = chkVis;
       const bufferEl   = tabPane.querySelector('#qhnua-buffer');
-      const statusDiv  = tabPane.querySelector('#hn-status');
-      const restrictionsDiv = tabPane.querySelector('#hn-restrictions');
+      statusDiv  = tabPane.querySelector('#hn-status');
+      restrictionsDiv = tabPane.querySelector('#hn-restrictions');
 
       currentStreetDiv = tabPane.querySelector('#hn-current-street');
       streetNameSpan = tabPane.querySelector('#hn-street-name');
@@ -2174,7 +2170,8 @@
         }
       };
       updateBatchHint();
-      setTimeout(updateBatchHint, 3000);
+      wmeSDK.Events.on({ eventName: 'wme-logged-in', eventHandler: updateBatchHint });
+      wmeSDK.Events.on({ eventName: 'wme-logged-out', eventHandler: updateBatchHint });
 
       const isChecked  = (el) => el?.hasAttribute('checked');
       const setChecked = (el, v) => { if (el) v ? el.setAttribute('checked', '') : el.removeAttribute('checked'); };
@@ -2182,9 +2179,7 @@
 
       bufferEl.value = String(LS.getBuffer());
       if (LS.getLayerVisible()) {
-        setChecked(chkVis, true);
-        userWantsLayerVisible = true;
-        updateLayerVisibility();
+        setUserLayerVisible(true);
       }
       bufferEl.addEventListener('change', () => {
         const val = Number(bufferEl.value);
@@ -2196,11 +2191,7 @@
       });
 
       chkVis.addEventListener('click', () => {
-        const on = isChecked(chkVis);
-        setChecked(chkVis, !on);
-        userWantsLayerVisible = !on;
-        LS.setLayerVisible(!on);
-        updateLayerVisibility();
+        setUserLayerVisible(!isChecked(chkVis));
       });
 
       const chkNoDups = tabPane.querySelector('#hn-no-duplicates');
@@ -2298,10 +2289,7 @@
         btnLoad.disabled = true;
         btnLoadLabel.textContent = 'Завантаження…';
 
-        if (lastSdkFeatureIds.length) {
-          wmeSDK.Map.removeFeaturesFromLayer({ layerName: SDK_LAYER_NAME, featureIds: lastSdkFeatureIds });
-          lastSdkFeatureIds = [];
-        }
+        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SDK_LAYER_NAME });
         streets = {};
         streetNames = {};
         currentStreetId = null;
@@ -2313,10 +2301,7 @@
 
         // Skip post-load side effects if user clicked Clear (or started another Load) mid-fetch
         if (myLoadId === currentLoadId) {
-          userWantsLayerVisible = true;
-          setChecked(chkVis, true);
-          LS.setLayerVisible(true);
-          updateLayerVisibility();
+          setUserLayerVisible(true);
         }
 
         btnLoad.disabled = false;
@@ -2328,18 +2313,12 @@
 
       function clearLayer() {
         currentLoadId++; // invalidate any in-flight load so its results are discarded
-        if (lastSdkFeatureIds.length) {
-          wmeSDK.Map.removeFeaturesFromLayer({ layerName: SDK_LAYER_NAME, featureIds: lastSdkFeatureIds });
-          lastSdkFeatureIds = [];
-        }
+        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SDK_LAYER_NAME });
         // Clear deduplication cache so reloading shows all addresses
         window.__uaRppSeenFeatures?.clear();
         lastRestriction = null;
         batchContext = { source: null, street: null };
-        userWantsLayerVisible = false;
-        wmeSDK.Map.setLayerVisibility({ layerName: SDK_LAYER_NAME, visibility: false });
-        setChecked(chkVis, false);
-        LS.setLayerVisible(false);
+        setUserLayerVisible(false);
         streets = {};
         streetNames = {};
         currentStreetId = null;
@@ -2347,7 +2326,7 @@
         currentStreetDiv.style.display = 'none';
         restrictionsDiv.innerHTML = '';
         statusDiv.innerHTML = `<b>Інструкція</b><br/>
-          1) Вибрати сегмент • 2) Натиснути "Завантажити" • 3) <b>Клікнути номер на карті для додавання</b>`;
+          1) Відкрийте потрібну область на карті • 2) Натиснути "Завантажити" • 3) <b>Клікнути номер на карті для додавання</b>`;
       }
 
       btnClear.addEventListener('click', clearLayer);
@@ -2357,9 +2336,7 @@
           if (typeof feat.lat !== 'number' || typeof feat.lon !== 'number' || isNaN(feat.lat) || isNaN(feat.lon)) return false;
           return true;
         });
-        if (lastSdkFeatureIds.length) {
-          wmeSDK.Map.removeFeaturesFromLayer({ layerName: SDK_LAYER_NAME, featureIds: lastSdkFeatureIds });
-        }
+        wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SDK_LAYER_NAME });
         const visibleSdk = visible.map((feat, i) => ({
           type: 'Feature',
           id: `qhnua-${i}`,
@@ -2369,7 +2346,7 @@
             street: feat.street,
             streetRaw: feat.streetRaw || '',
             houseNumberRaw: feat.houseNumberRaw || '',
-            city: feat.settlement || '',
+            city: feat.city || '',
             processed: feat.processed,
             conflict: feat.conflict,
             isSelectedStreet: feat.street === currentStreetId,
@@ -2377,17 +2354,20 @@
           }
         }));
         wmeSDK.Map.addFeaturesToLayer({ layerName: SDK_LAYER_NAME, features: visibleSdk });
-        lastSdkFeatureIds = visibleSdk.map(f => f.id);
       };
 
       // Register keyboard shortcuts
-      ['qhnua-load', 'qhnua-clear'].forEach(id => {
-        try { wmeSDK.Shortcuts.deleteShortcut({ shortcutId: id }); } catch (_) {}
-      });
       [
         { shortcutId: 'qhnua-load',  shortcutKeys: 'AS+l', description: 'UA-RPP: Завантажити', callback: loadSelectedStreet },
-        { shortcutId: 'qhnua-clear', shortcutKeys: 'AS+k', description: 'UA-RPP: Очистити',                callback: clearLayer }
+        { shortcutId: 'qhnua-clear', shortcutKeys: 'AS+k', description: 'UA-RPP: Очистити',    callback: clearLayer }
       ].forEach(spec => {
+        if (wmeSDK.Shortcuts.isShortcutRegistered({ shortcutId: spec.shortcutId })) {
+          try { wmeSDK.Shortcuts.deleteShortcut({ shortcutId: spec.shortcutId }); } catch (_) {}
+        }
+        if (wmeSDK.Shortcuts.areShortcutKeysInUse({ shortcutKeys: spec.shortcutKeys })) {
+          console.warn('[UA-RPP] keys in use', spec.shortcutKeys);
+          return;
+        }
         try { wmeSDK.Shortcuts.createShortcut(spec); }
         catch (e) { console.warn('UA-RPP: не вдалося зареєструвати хоткей', spec.shortcutId, e); }
       });
@@ -2398,24 +2378,13 @@
 
           // Get visible map bounds instead of segment selection
           const ext = wmeSDK.Map.getMapExtent();
-          // WME SDK format can be: [lonMin, latMin, lonMax, latMax] array or { lonMin, latMin, lonMax, latMax }
-          let lonMin, latMin, lonMax, latMax;
-          if (Array.isArray(ext)) {
-            [lonMin, latMin, lonMax, latMax] = ext;
-          } else if (ext) {
-            // Try multiple property name variations
-            lonMin = ext.lonMin ?? ext._southWest?.lng ?? ext.southWest?.lng;
-            latMin = ext.latMin ?? ext._southWest?.lat ?? ext.southWest?.lat;
-            lonMax = ext.lonMax ?? ext._northEast?.lng ?? ext.northEast?.lng;
-            latMax = ext.latMax ?? ext._northEast?.lat ?? ext.northEast?.lat;
-          }
-
-          if (lonMin === undefined || latMin === undefined) {
+          if (!Array.isArray(ext) || ext.length < 4) {
             loading.style.display = 'none';
             statusDiv.textContent = 'Не вдалося отримати межі карти.';
             resolve();
             return;
           }
+          const [lonMin, latMin, lonMax, latMax] = ext;
 
           const centerLat = (latMin + latMax) / 2;
           const centerLon = (lonMin + lonMax) / 2;
@@ -2501,9 +2470,7 @@
 
                 const normalizedNum = normalizeHouseNumber(item.number);
                 const processed = false;
-
-                // Also check for conflicts (different number nearby)
-                const conflict = hasConflict(normalizedNum, item.lon, item.lat, null);
+                const conflict = false;
 
                 // Create unique key: number + street only (same address cannot appear twice on one street)
                 // Deduplication persists across reloads until Clear is clicked
@@ -2515,7 +2482,8 @@
                   number: normalizedNum,
                   street: item.street,
                   streetRaw: item.streetRaw || '',
-                  houseNumberRaw: item.houseNumberRaw || normalizedNum,
+                  houseNumberRaw: normalizeHouseNumber(item.houseNumberRaw || normalizedNum),
+                  city: item.city || '',
                   processed,
                   conflict,
                   lon: item.lon,
@@ -2549,10 +2517,7 @@
                 currentStreetDiv.style.display = 'none';
               }
 
-              if (lastSdkFeatureIds.length) {
-                wmeSDK.Map.removeFeaturesFromLayer({ layerName: SDK_LAYER_NAME, featureIds: lastSdkFeatureIds });
-                lastSdkFeatureIds = [];
-              }
+              wmeSDK.Map.removeAllFeaturesFromLayer({ layerName: SDK_LAYER_NAME });
 
               applyFeatureFilter();
 
@@ -2574,7 +2539,8 @@
                       number: normalizedNum,
                       street: item.street,
                       streetRaw: item.streetRaw || '',
-                      houseNumberRaw: item.houseNumberRaw || normalizedNum,
+                      houseNumberRaw: normalizeHouseNumber(item.houseNumberRaw || normalizedNum),
+                      city: item.city || '',
                       processed: false,
                       conflict: false,
                       lon: item.lon,
@@ -2597,11 +2563,8 @@
               }
 
               // Ensure layer is visible after load
-              lastComputedVisibility = true; // Force visibility state
-              wmeSDK.Map.setLayerVisibility({ layerName: SDK_LAYER_NAME, visibility: true });
-              userWantsLayerVisible = true;
-              setChecked(chkVis, true);
-              LS.setLayerVisible(true);
+              lastComputedVisibility = null;
+              setUserLayerVisible(true);
 
               // For primary sources: hide loading now, OSM will update status later
               if (hasPrimarySources) {
@@ -2626,40 +2589,67 @@
       });
   }
 
-  (unsafeWindow || window).SDK_INITIALIZED.then(() => {
-    wmeSDK = getWmeSdk({ scriptId: 'quick-rpp-ua-importer', scriptName: 'Quick RPP Importer (UA)' });
-    wmeSDK.Events.once({ eventName: 'wme-ready' }).then(() => {
-      const required = [
-        'Map.addLayer',
-        'Map.addFeaturesToLayer',
-        'Map.removeFeaturesFromLayer',
-        'Map.setLayerVisibility',
-        'Map.getZoomLevel',
-        'Map.getMapExtent',
-        'Map.getMapPixelFromLonLat',
-        'DataModel.Venues.addVenue',
-        'DataModel.Venues.updateVenue',
-        'DataModel.Venues.updateAddress',
-        'DataModel.Venues.updateVenueIsResidential',
-        'DataModel.Venues.replaceNavigationPoints',
-        'DataModel.Venues.getAddress',
-        'DataModel.Venues.getAll',
-        'DataModel.Streets.getStreet',
-        'DataModel.Streets.getById',
-        'Editing.setSelection'
-      ];
-      const missing = required.filter(path => {
-        const parts = path.split('.');
-        let cur = wmeSDK;
-        for (const part of parts) { cur = cur?.[part]; if (cur == null) return true; }
-        return false;
-      });
-      if (missing.length) {
-        console.error('[UA-RPP] WME SDK відсутні необхідні API:', missing);
-        toast(`UA-RPP: WME SDK не має ${missing.length} необхідних API. Див. консоль.`, 'error');
-        return;
-      }
-      init();
+  const pageWindow = (typeof unsafeWindow !== 'undefined' && unsafeWindow) ? unsafeWindow : window;
+  function bootstrap() {
+    if (!pageWindow.SDK_INITIALIZED) {
+      console.warn('[UA-RPP] WME SDK not found on this page');
+      return;
+    }
+    pageWindow.SDK_INITIALIZED.then(() => {
+      // NOTE: legacy sync mode kept intentionally; async migration planned
+      wmeSDK = pageWindow.getWmeSdk({ scriptId: 'quick-rpp-ua-importer', scriptName: 'Quick RPP Importer (UA)' });
+      const start = () => {
+        const required = [
+          'Map.addLayer',
+          'Map.addFeaturesToLayer',
+          'Map.removeFeaturesFromLayer',
+          'Map.removeAllFeaturesFromLayer',
+          'Map.setLayerVisibility',
+          'Map.getZoomLevel',
+          'Map.getMapExtent',
+          'Map.getMapPixelFromLonLat',
+          'Map.getPixelFromLonLat',
+          'Map.getMapViewportElement',
+          'DataModel.Venues.addVenue',
+          'DataModel.Venues.updateVenue',
+          'DataModel.Venues.updateAddress',
+          'DataModel.Venues.updateVenueIsResidential',
+          'DataModel.Venues.replaceNavigationPoints',
+          'DataModel.Venues.getAddress',
+          'DataModel.Venues.getAll',
+          'DataModel.Venues.getById',
+          'DataModel.Segments.getAll',
+          'DataModel.Segments.getById',
+          'DataModel.Streets.getAll',
+          'DataModel.Streets.getById',
+          'Editing.setSelection',
+          'Editing.getSelection',
+          'Editing.isEditingAllowed',
+          'State.getUserInfo',
+          'State.isReady',
+          'Sidebar.registerScriptTab',
+          'Shortcuts.createShortcut'
+        ];
+        const missing = required.filter(path => {
+          const parts = path.split('.');
+          let cur = wmeSDK;
+          for (const part of parts) { cur = cur?.[part]; if (cur == null) return true; }
+          return false;
+        });
+        if (missing.length) {
+          console.error('[UA-RPP] WME SDK відсутні необхідні API:', missing);
+          toast(`UA-RPP: WME SDK не має ${missing.length} необхідних API. Див. консоль.`, 'error');
+          return;
+        }
+        init();
+      };
+      if (wmeSDK.State.isReady()) start();
+      else wmeSDK.Events.once({ eventName: 'wme-ready' }).then(start);
     });
-  });
+  }
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', bootstrap);
+  } else {
+    bootstrap();
+  }
 })();

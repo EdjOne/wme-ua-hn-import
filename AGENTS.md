@@ -45,7 +45,7 @@ python3 wme_bot.py --api
 ├── wme_bot.py                # Telegram бот + API
 ├── repo/                     # код Словении (оригинал)
 ├── src/
-`├── ua-hn-import.user.js  # v1.9.0`
+`├── ua-hn-import.user.js  # v1.13.0`
 ```
 
 ## ✅ Статус
@@ -191,3 +191,4 @@ python3 wme_bot.py --api
 - **v1.12.9**: Фікс: одинарний клік на маркері біля безіменної дороги — шукає найближчий іменований сегмент або використовує назву з маркера. Batch — пропускає (як було).
 - **v1.12.10**: Фікс: у батчі (Alt+click) снап більше НЕ робить фолбек на чужу вулицю в 100м — далекий маркер лишається на своїй координаті (раніше міг прилипнути до випадкової дороги). Одинарний клік — фолбек збережено.
 - **v1.12.11**: Батч-створення RPP (Alt+click) — тільки для L5/L6. Для нижчих рівнів Alt+click не створює нічого + попередження. У панелі — статус доступу до батчу. Рівень: `wmeSDK.State.getUserInfo().rank + 1` (SDK rank 0-based).
+- **v1.13.0**: SDK-рефакторинг: власні DOM-тости замість неіснуючого wmeSDK.Notifications; Venues.updateAddress через addressData; lockRank без setTimeout; LayerSwitcher-чекбокс; removeAllFeaturesFromLayer; getPixelFromLonLat/getMapViewportElement замість DOM-офсетів; State.isReady + wme-ready; @match лише редактор; GM_xmlhttpRequest для Visicom; GM_setClipboard; фікси restrictionsDiv/statusDiv, міста в тултипі, mousedown-перевірки. Номер: «цифра-тире-літера» → без тире (12-А → 12А).
